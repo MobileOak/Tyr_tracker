@@ -1,6 +1,5 @@
 import ctypes
 import os
-import json
 import queue
 import re
 import sqlite3
@@ -113,7 +112,7 @@ END_MARK_WIDTH = 115          # approximate width of one record, used to place t
 KNOWN_MAPS = ["CORE", "DIVIDE", "SCORCH", "WIND VALLEY"]   # seen so far; new maps are learned
 NAME_MATCH_MIN = 80                    # how close an OCR reading must be to a known map name (0-100)
 MAP_NAME_REGION = (40, 50, 480, 90)    # map name, top-left of the results screen (reference coords)
-TANK_REFS_DIR = "tank_refs"            # one picture per tank (L1.png ...) plus names.json; see make_tank_refs.py
+TANK_REFS_DIR = "tank_refs"            # one picture per tank, named after it: ROOK.png, PYRE.png
 MY_TAB_X = (52, 82)                    # the tab at the left of a results-screen row: yellow on your own row
 TANK_PICTURE_X = (165, 372)            # the tank picture inside a results-screen row
 TANK_MATCH_MIN = 30                    # matching image features needed to call it a match
@@ -122,7 +121,8 @@ TAB_MIN_VALUE = 40                     # how bright (0-255) your yellow tab must
 
 # Auto-detect the loading screen (shows win/loss records on it)
 AUTO_LOADING = True
-LOADING_REF_IMAGE = "loading_screen.png"   # your loading-screen screenshot, in the project root
+IMAGE_REF_DIR = "image_refs"           # reference images for auto-detect (small crops, see README)
+LOADING_IMAGES = ("ally_label.png", "enemy_label.png")   # the ALLY TEAM / ENEMY TEAM labels
 AUTO_POLL_SECONDS = 1.0                    # how often to check the screen
 AUTO_DELAY_SECONDS = 1                     # wait after detection so all names have loaded
 ALLY_LABEL = (116, 168, 246, 192)          # "ALLY TEAM" text (reference coords)
@@ -132,7 +132,7 @@ LABEL_MATCH_MIN = 0.75                     # 0-1, higher = stricter
 
 # Auto-detect the victory/defeat screen (saves the match and shows updated records)
 AUTO_END = True
-END_REF_IMAGE = "end_screen.png"           # your victory/defeat screenshot, in the project root
+END_IMAGES = ("handshake.png", "shield.png")             # the handshake and shield column icons
 RECORD_COOLDOWN_SECONDS = 5                # after an end-screen read that errored, wait this long before retrying
 SCOREBOARD_AREA = (48, 335, 2512, 1020)   # the table of players on the results screen (reference coords)
 SETTLE_INTERVAL = 0.4                      # seconds between the two frames compared while waiting for the fade-in
@@ -246,7 +246,7 @@ def read_map(img):
 
 
 # ---------------- Which tank is mine? (picture matching) ----------------
-tank_refs = {"features": {}, "names": {}, "images": {}}   # filled by load_tank_refs() at startup
+tank_refs = {"features": {}, "images": {}}   # filled by load_tank_refs() at startup
 _sift = _clahe = _matcher = None
 
 
@@ -264,34 +264,45 @@ def picture_features(img):
 
 
 def load_tank_refs():
-    """Loads the reference pictures (tank_refs/*.png, the file name is the tank's key) and
-    their display names (tank_refs/names.json)."""
-    feats, names, images = {}, {}, {}
+    """Loads every .png in tank_refs/. The file name is the tank's name: PYRE.png is the tank
+    PYRE, and that's the name stored in the database and shown in the stats. Adding a tank is
+    just dropping its picture in and restarting."""
+    feats, images = {}, {}
     if os.path.isdir(TANK_REFS_DIR):
         for fn in sorted(os.listdir(TANK_REFS_DIR)):
             stem, ext = os.path.splitext(fn)
-            img = cv2.imread(os.path.join(TANK_REFS_DIR, fn)) if ext.lower() == ".png" else None
+            if ext.lower() != ".png":
+                continue
+            key = " ".join(stem.upper().split())
+            if not TANK_NAME_RE.fullmatch(key):
+                log(f"tank_refs: skipped {fn} - use letters, digits, spaces, '-' or '_' in the name")
+                continue
+            if key in feats:
+                log(f"tank_refs: skipped {fn} - another picture is already called {key}")
+                continue
+            img = cv2.imread(os.path.join(TANK_REFS_DIR, fn))
             if img is None:
+                log(f"tank_refs: skipped {fn} - could not read it")
                 continue
             kp, des = picture_features(img)
-            if des is not None and len(kp) >= 4:
-                feats[stem] = (kp, des)
-                images[stem] = img
-        try:
-            with open(os.path.join(TANK_REFS_DIR, "names.json"), encoding="utf-8") as f:
-                names = json.load(f)
-        except (OSError, ValueError):
-            pass
-    tank_refs["features"], tank_refs["names"], tank_refs["images"] = feats, names, images
+            if des is None or len(kp) < 4:
+                log(f"tank_refs: skipped {fn} - too little detail to match")
+                continue
+            feats[key] = (kp, des)
+            images[key] = img
+    tank_refs["features"], tank_refs["images"] = feats, images
     if feats:
-        log(f"Tank pictures: {len(feats)} loaded from {os.path.abspath(TANK_REFS_DIR)}")
+        log(f"Tank pictures: {len(feats)} loaded ({', '.join(sorted(feats))})")
     else:
         log(f"No tank pictures in {os.path.abspath(TANK_REFS_DIR)} - your tank won't be identified")
 
 
+TANK_NAME_RE = re.compile(r"[A-Z0-9_ -]+")   # what a tank's name may contain (same rule as migrate_tank_names.py)
+
+
 def tank_label(key):
-    """The name to show for a tank key (the key itself until it's been given a name)."""
-    return tank_refs["names"].get(key, key)
+    """The name shown for a tank. The picture's file name is the name, so it's the key itself."""
+    return key
 
 
 def row_tab_colors(img):
@@ -827,6 +838,22 @@ def all_match(img, boxes, templates, minimum):
     return all(label_score(img, box, tpl) >= minimum for box, tpl in zip(boxes, templates))
 
 
+def load_templates(files, boxes):
+    """Templates from image_ref/: one small picture per label or icon, in grayscale, sized to the
+    box the matcher expects (the box is in reference coordinates, so it scales for any screen).
+    Returns None, and logs why, if a file is missing or unreadable."""
+    out = []
+    for fn, box in zip(files, boxes):
+        path = os.path.join(IMAGE_REF_DIR, fn)
+        img = cv2.imread(path)
+        if img is None:
+            log(f"image_ref: could not load {path} - auto-detect for it is off")
+            return None
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        out.append(cv2.resize(gray, (box[2] - box[0], box[3] - box[1]), interpolation=cv2.INTER_AREA))
+    return out
+
+
 def is_loading_screen(img, templates):
     return all_match(img, (ALLY_LABEL, ENEMY_LABEL), templates, LABEL_MATCH_MIN)
 
@@ -1107,13 +1134,10 @@ def main():
 
     triggers = []
     if AUTO_LOADING:
-        ref = cv2.imread(LOADING_REF_IMAGE)
-        if ref is None:
-            print(f"AUTO_LOADING off: could not load {LOADING_REF_IMAGE}")
+        templates = load_templates(LOADING_IMAGES, (ALLY_LABEL, ENEMY_LABEL))
+        if templates is None:
+            print("AUTO_LOADING off: see the image_ref message above")
         else:
-            templates = [label_template(ref, b) for b in (ALLY_LABEL, ENEMY_LABEL)]
-            cv2.imwrite("template_ally.png", templates[0])    # so you can eyeball the crops
-            cv2.imwrite("template_enemy.png", templates[1])
             triggers.append(AutoTrigger("Loading screen",
                                         lambda img, t=templates: is_loading_screen(img, t),
                                         "overlay", AUTO_DELAY_SECONDS, key="loading",
@@ -1122,13 +1146,10 @@ def main():
             screen_state["loading_watched"] = True
             print("Auto-detect on for loading screen (ALLY TEAM / ENEMY TEAM labels).")
     if AUTO_END:
-        ref = cv2.imread(END_REF_IMAGE)
-        if ref is None:
-            print(f"AUTO_END off: could not load {END_REF_IMAGE}")
+        templates = load_templates(END_IMAGES, (HANDSHAKE_ICON, SHIELD_ICON))
+        if templates is None:
+            print("AUTO_END off: see the image_ref message above")
         else:
-            templates = [label_template(ref, b) for b in (HANDSHAKE_ICON, SHIELD_ICON)]
-            cv2.imwrite("template_handshake.png", templates[0])
-            cv2.imwrite("template_shield.png", templates[1])
             triggers.append(AutoTrigger("End screen",
                                         lambda img, t=templates: is_end_screen(img, t),
                                         "auto_record", 0, repeat=True, key="end",
