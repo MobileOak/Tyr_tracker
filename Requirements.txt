@@ -1,0 +1,7 @@
+# Tyr Tracker - install with:  pip install -r requirements.txt
+easyocr              # reads player names; installs PyTorch (a large download) and fetches its models on first run
+opencv-python>=4.4   # screen matching; 4.4 or newer is needed for the tank picture matching (SIFT)
+numpy
+mss                  # screen capture
+keyboard             # the F9 quit hotkey
+rapidfuzz            # matches slightly different spellings of the same player name
